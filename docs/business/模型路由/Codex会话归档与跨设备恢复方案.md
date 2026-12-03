@@ -1,64 +1,75 @@
-# Codex 会话归档与跨设备恢复技术方案
+# Codex 跨设备会话续接技术方案
 
-> `Draft` · v0.1 · 2026-12-03 · [评审任务 Project 287](https://project.yeying.pub/single/task/287) · [背景讨论 Project 282](https://project.yeying.pub/single/task/282)
->
-> 方案负责人、评审人和开发窗口待确认
+> `Draft` · v0.2 · 2026-12-04 · [评审任务 Project 287](https://project.yeying.pub/single/task/287) · [背景讨论 Project 282](https://project.yeying.pub/single/task/282)
 
 ## 0. 摘要
 
-用户在电脑 A 用 Codex，Router 保存对话。换到电脑 B 后，从 Router 网页选择会话下载 JSON，用夜莺配置器导入原版 Codex，继续聊天。
+**主方案采用 Codex App 原生 SSH 连接和自托管 Codex App Server。** 用户在任一 Windows 客户端打开同一个远端项目，选择原会话继续。会话、项目文件和终端都在远端主机上，夜莺 Router 负责转发模型请求。 [Codex SSH 连接说明](https://learn.chatgpt.com/docs/remote-connections#connect-to-an-ssh-host)
 
 ## 1. 背景与问题定义
 
-当前 Router 的响应 ID 绑定用于定位上游渠道。本方案解决换设备后的文字对话恢复。工作区、终端和工具状态另行处理。 [现有 Responses 行为](Responses有状态会话兼容性.md)
+用户换电脑后需要接着做同一个任务，并继续使用夜莺 Router。首期覆盖在远端项目创建的会话。已有本地会话可另测 Codex 的 Handoff。上游账号切换仍按 Router 的 Responses 续接策略处理。 [Codex Handoff](https://learn.chatgpt.com/docs/remote-connections#hand-off-a-chat-between-hosts) · [现有 Responses 行为](Responses有状态会话兼容性.md)
 
 ## 2. 需求与约束
 
-归档由用户主动开启。Router 网页提供本人会话的查看、下载和删除。用户按标题和时间选会话，钱包登录在 Router 网页完成。
+两个客户端都要能通过 SSH 登录同一远端账号。远端登录 Shell 的 `PATH` 要能找到 `codex`，远端账号能访问项目和 Codex 会话目录。首次打开项目由用户确认信任。Router 的 URL、模型与 API Key 配在运行 App Server 的远端账号下。 [Codex SSH 连接说明](https://learn.chatgpt.com/docs/remote-connections#connect-to-an-ssh-host)
 
 ## 3. 方案对比
 
-| 维度 | A · 夜莺 Router 归档与导入 | B · OpenAI Codex Cloud |
-| --- | --- | --- |
-| 执行与工作区 | Codex 在当前电脑运行。换机只恢复已归档的文字，项目文件由用户另行准备 | 任务和改动留在 OpenAI 托管的工作区，原电脑关机后任务也能继续。 [云端环境](https://learn.chatgpt.com/docs/environments/cloud-environments) |
-| 换设备怎么继续 | 从 Router 网页下载 JSON，在第二台电脑导入 Codex 并关联原归档 | 在支持的桌面、网页或手机直接打开同一个云任务。 [跨设备续接](https://learn.chatgpt.com/docs/environments/cloud-environments#continue-on-web-or-mobile) |
-| 已有本地对话 | 从用户开启归档时开始保存经 Router 的对话，换机可导入已归档部分 | IDE 可携带本地上下文和源码改动创建新云任务。原会话的 Handoff 目标是已连接的主机。 [云端委派](https://learn.chatgpt.com/docs/prompting#cloud-delegation-ide--cloud) · [Handoff](https://learn.chatgpt.com/docs/remote-connections#hand-off-a-chat-between-hosts) |
-| 夜莺 Router 接入 | 两台电脑继续使用夜莺 Router。夜莺负责归档、权限和导入兼容 | CLI `0.173.0` 创建云任务时可传模型及 provider 标识，请求没有本机 `base_url` 或 API Key 字段。云任务能否接入夜莺 Router 尚未实测。 [云任务创建源码](https://github.com/openai/codex/blob/rust-v0.173.0/codex-rs/cloud-client/src/prewarm.rs) |
-
-新任务可以直接在 Codex Cloud 启动时，方案 B 的换机步骤更少。本期面向本地使用夜莺 Router 的用户，要求换机后恢复已归档的对话并继续走 Router，因此建议采用 A。
+| 方案 | 执行和保存位置 | 换设备方式 | 夜莺 Router 接入 |
+| --- | --- | --- | --- |
+| **自托管 App Server + SSH** | 用户或团队的远端主机 | 连接同一主机，直接打开原会话 | 在远端配置 Router，客户端共用远端项目和模型配置 |
+| Router 归档与导入 | 各自电脑运行 Codex，Router 另存文字对话 | 下载 JSON，再导入目标电脑的 Codex | 继续走 Router，需要开发归档、导出和导入 |
+| OpenAI Codex Cloud | OpenAI 托管工作区 | 从受支持的客户端打开同一云任务 | 自定义夜莺 Router 接入待验证。 [Codex Cloud](https://learn.chatgpt.com/docs/environments/cloud-environments#continue-on-web-or-mobile) |
 
 ## 4. 详细设计
 
-1. **保存**。Router 按鉴权账户、会话 ID、轮次 ID 将新增用户文字和已完成的助手文字写入 PostgreSQL。多次工具请求和上游重试按轮次去重，无法确认完整的轮次标记缺口。 [Router 数据结构](../../architecture/数据结构.md)
-2. **导入**。在 Router 网页下载带版本和会话标识的 JSON。配置器选文件并预览标题，在本地转成 Claude Code 会话格式，由 Codex App Server 创建会话。 [官方导入接口](https://learn.chatgpt.com/docs/app-server#detect-and-import-external-agent-config)
-3. **续写**。配置器打开 Router 确认页，用户用网页登录状态将新的 Codex 会话关联到原记录。Router 核对归属和导出版本后切换写入来源，重复提交安全。只有本人可以操作，日志只记状态和计数。
+```mermaid
+flowchart LR
+    A["Windows Codex App A"] -->|SSH| S["远端 Codex App Server"]
+    B["Windows Codex App B"] -->|SSH| S
+    S --> H["远端项目与原生会话记录"]
+    S -->|Responses API| R["夜莺 Router"]
+    R --> M["上游模型"]
+```
 
-用户侧接口提供列表、导出、删除和绑定。归档按账户和更新时间查询，消息按会话和序号读取。导出 JSON 包含格式版本、归档 ID、修订号和有序消息。拟议接口随实现纳入 OpenAPI。
+1. **远端主机**。安装 Codex 并配置夜莺 Router。App 通过 SSH 在远端启动 App Server。远端 Codex 在自己的会话目录写入历史，后续客户端从同一目录打开原会话。
+2. **Windows 客户端**。用现有 OpenSSH 别名连接，选择远端项目。配置器首期可复用该别名并打开 Codex 的 SSH 设置，由用户启用连接和确认项目。 [Codex 官方连接链接](https://learn.chatgpt.com/docs/reference/commands#settings)
+3. **自动预填**。隔离实验中，App 读取 `$CODEX_HOME/codex-app/config.json` 里的 SSH 别名和远端目录，经 `codex://codex-app/apply-config` 加载后弹出「信任文件夹」。配置器集成时按支持版本复测，手动的 SSH 设置入口可以独立使用。
 
 ## 5. 实施、发布与回滚
 
-评审后并行开发 Router 归档、网页入口和 Windows 导入，再用测试账户完成联调。出现串话、越权或推理回归时关闭归档入口，已有持久化记录保留，推理继续。
+评审后先用两台 Windows 和带模型权益的测试 Router Key 联调，再将 SSH 连接预填接入配置器。需要撤回时，移除配置器添加的连接配置，远端已有会话和工作区仍可在原主机打开。
 
 ## 6. 测试与验证
 
-- **已实测**。Windows Codex CLI `0.171.0-alpha.13.2` 能导入两轮文字，重复导入无副本，源文件追加一轮后更新了原会话。
-- **待验收**。A 聊两轮，B 导入后能读回原文、接着问，第三轮出现在 Router 同一条会话中。同时检查断流、重复请求和跨账户访问。
+**环境**。UU 的一台 Windows 运行实际 Codex App，WSL 提供隔离的 OpenSSH 和 Codex App Server。推理端为本地 Responses 模拟接口，使用测试 Key。单 App 实验确认的版本为 Windows App `26.1120.6357.0`、远端 App Server `0.151.0`。
+
+| 实验 | 结果 |
+| --- | --- |
+| **重启 App 后续接** | 在远端项目发消息后关闭 App。重新启动并打开原会话，第二次请求带上了上一轮提问和回复，App 显示了续接结果。 |
+| **同一台 Windows 上的两个 App 同时在线** | A、B 使用各自的配置和缓存。A 创建会话后保持打开。B 新启动后找到了这条会话，读到旧消息并继续发消息。A 无需刷新就显示了 B 的消息和回复。两个进程当时都在线，两个轮次写入了远端同一份会话记录。 |
+
+双 App 实验同时核对了界面、远端会话文件和模拟接口请求。B 的 `POST /v1/responses` 带有 A 的问题、A 的回复和 B 的新消息。A、B 的实验截图与检查结果保存在 UU 的 `E:\YeyingCodexDualApp20261204`。
+
+**待验收**。两台物理机连同一主机、真实夜莺 Router 推理、任务执行中断线重连，以及两个客户端同时提交时的表现。
 
 ## 7. 风险与应对
 
-工具中间响应、压缩摘要可能被误收录，无法确认完整时标记缺口。Codex 版本升级可能改变导入行为，每个支持版本需通过导入回归。
+远端主机休眠、断网或会话目录丢失都会影响继续使用。试点需确定主机的可用性、会话目录备份方式和 SSH 账号授权。App 升级后复测远端项目发现、对话续接和连接预填。
 
 ## 8. 可观测性与排查
 
-记录归档失败、识别缺口、导入失败和关联冲突。异常时依次核对采集、数据库写入和导入返回状态。灰度前比对启用归档前后的推理延迟。
+按 SSH 登录、远端 `codex` 启动、项目及会话读取、Router 推理四步定位。桌面连接日志确认 App Server 是否已连接，远端会话文件和 Router 请求记录确认续接与推理是否完成。
 
 ## 9. 评审清单
 
-- [x] 已写明方案对比、数据流程、验证与回滚。
-- [ ] 确认归档保留期限、支持的 Windows Codex 版本和双机联调环境。
+- [x] 实际 Windows App 重启续接、双 App 续接及界面更新。
+- [ ] 确定试点主机、支持版本和配置器接入范围。
+- [ ] 完成两台物理机与真实 Router 验收。
 
 ## 附录 A · AI 协作记录
 
-- **A.1 工具与时间**。2026-12-03 使用 Codex 起草，依据 Router 当前实现、官方导入文档和隔离实验。
-- **A.2 请求与产出**。按社区模板梳理 Router 保存、用户选 JSON 和本地导入。草案沿用讨论中的网页钱包登录与本地文件导入。
-- **A.3 人工判断**。方案待社区评审，隔离导入实验已验证，完整双机流程待验收。 [社区技术方案模板](https://github.com/yeying-community/book/blob/main/yeying/specification/TECHNICAL_PROPOSAL.md)
+- **A.1 工具与时间**。2026-12-03 至 2026-12-04 使用 Codex 起草并更新，依据实际 Windows App、OpenSSH 和模拟 Responses 接口的实验结果。
+- **A.2 请求与产出**。沿用社区模板，将自托管 App Server 设为主方案，保留原归档导入方案供评审比较。 [社区技术方案模板](https://github.com/yeying-community/book/blob/main/yeying/specification/TECHNICAL_PROPOSAL.md)
+- **A.3 人工判断**。主机选择、连接配置器集成和正式验收待评审。
