@@ -19,7 +19,7 @@ export default HTMLToastContent;
 const ADMIN_ROLE_FLOOR = 10;
 const ROOT_ROLE_FLOOR = 100;
 
-function readUserFromStorage() {
+export function readUserFromStorage() {
   if (typeof localStorage === 'undefined') return null;
   const raw = localStorage.getItem('user');
   if (!raw) return null;
@@ -129,18 +129,24 @@ if (isMobile()) {
 
 export function showError(error, options = {}) {
   if (!error) return;
+  if (error.silentNetworkFailure) return;
   console.error(error);
   const mergedErrorOptions = { ...showErrorOptions, ...options };
   if (error.message) {
     if (error.name === 'AxiosError') {
+      if (!error.response) {
+        toast.error(i18n.t('common.server_unreachable'), mergedErrorOptions);
+        return;
+      }
       switch (error.response.status) {
         case 401:
+          if (window.location.pathname.replace(/\/$/, '') === '/login') return;
           toast.error(i18n.t('common.session_expired'), mergedErrorOptions);
           {
             const loginPath = buildLoginPath(window.location);
-            window.location.href = `${loginPath}${
+            window.location.replace(`${loginPath}${
               loginPath.includes('?') ? '&' : '?'
-            }expired=${Date.now()}`;
+            }expired=${Date.now()}`);
           }
           break;
         case 429:

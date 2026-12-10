@@ -138,6 +138,8 @@ func SetApiRouter(engine *gin.Engine) {
 			publicTokenRoute.DELETE("/:id", token.DeleteToken)
 		}
 
+		publicRouter.GET("/personal/groups/default", middleware.UserAuth(), personalchannel.GetDefaultGroup)
+		publicRouter.PUT("/personal/groups/default", middleware.UserAuth(), personalchannel.UpdateDefaultGroup)
 		registerPersonalChannelRoutes(publicRouter.Group("/personal/channels"))
 
 		publisherRoute := publicRouter.Group("/publisher")
@@ -272,6 +274,8 @@ func SetApiRouter(engine *gin.Engine) {
 	adminRouter := engine.Group("/api/v1/admin")
 	adminRouter.Use(gzip.Gzip(gzip.DefaultCompression))
 	adminRouter.Use(middleware.GlobalAPIRateLimit())
+	adminRouter.GET("/model/status", middleware.AdminAuth(), admin.GetAdminModelStatus)
+	adminRouter.GET("/model/ranking", middleware.AdminAuth(), admin.GetAdminModelRanking)
 	{
 		adminUserRoute := adminRouter.Group("/user")
 		adminUserRoute.Use(middleware.AdminAuth())

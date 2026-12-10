@@ -21,6 +21,7 @@ import (
 	"github.com/yeying-community/router/common/config"
 	"github.com/yeying-community/router/common/helper"
 	"github.com/yeying-community/router/common/random"
+	"github.com/yeying-community/router/internal/relay/adaptor/deepseek"
 	relaychannel "github.com/yeying-community/router/internal/relay/channel"
 	"gorm.io/gorm"
 )
@@ -78,7 +79,7 @@ func (PersonalChannelModelRoute) TableName() string { return PersonalChannelMode
 
 func NormalizePersonalRoutePolicy(value string) string {
 	switch strings.TrimSpace(strings.ToLower(value)) {
-	case PersonalRoutePolicyPersonalOnly, PersonalRoutePolicyCommunityOnly, PersonalRoutePolicyCommunityFirst:
+	case RoutePolicyGroupOrder, PersonalRoutePolicyPersonalOnly, PersonalRoutePolicyCommunityOnly, PersonalRoutePolicyCommunityFirst:
 		return strings.TrimSpace(strings.ToLower(value))
 	case PersonalRoutePolicyCommunityFallback, PersonalRoutePolicyPersonalFirst:
 		return PersonalRoutePolicyPersonalFirst
@@ -175,6 +176,8 @@ func (connection *PersonalChannel) normalize() error {
 }
 
 func (connection *PersonalChannel) hydrate() {
+	connection.Id = strings.TrimSpace(connection.Id)
+	connection.UserId = strings.TrimSpace(connection.UserId)
 	var models []string
 	_ = json.Unmarshal([]byte(connection.ModelsJSON), &models)
 	connection.Models = normalizePersonalProviderModels(models)
@@ -244,8 +247,12 @@ func decryptPersonalProviderCredential(value string) (string, error) {
 }
 
 func ListPersonalChannels(userID string) ([]PersonalChannel, error) {
+	return listPersonalChannels(DB.Where("user_id = ?", strings.TrimSpace(userID)))
+}
+
+func listPersonalChannels(query *gorm.DB) ([]PersonalChannel, error) {
 	rows := make([]PersonalChannel, 0)
-	if err := DB.Where("user_id = ?", strings.TrimSpace(userID)).Order("priority desc, updated_at desc, id asc").Find(&rows).Error; err != nil {
+	if err := query.Order("priority desc, updated_at desc, id asc").Find(&rows).Error; err != nil {
 		return nil, err
 	}
 	for i := range rows {
@@ -277,8 +284,8 @@ func ListPersonalChannelModels(userID string) ([]string, error) {
 		return []string{}, nil
 	}
 	rows := make([]PersonalChannel, 0)
-	if err := DB.Select("models_json").
-		Where("user_id = ? AND status = ?", strings.TrimSpace(userID), PersonalChannelStatusEnabled).
+	if err := routablePersonalChannels(DB).Select("models_json").
+		Where("user_id = ?", strings.TrimSpace(userID)).
 		Find(&rows).Error; err != nil {
 		return nil, err
 	}
@@ -296,7 +303,7 @@ func ListPersonalChannelModels(userID string) ([]string, error) {
 // assigned and a model that is already available through a package retains its
 // package provider metadata.
 func MergePersonalChannelModelsIntoEntitlements(userID string, payload UserEntitlementModelsPayload) (UserEntitlementModelsPayload, error) {
-	connections, err := ListPersonalChannels(userID)
+	connections, err := ListRoutablePersonalChannels(userID)
 	if err != nil {
 		return payload, err
 	}
@@ -315,9 +322,6 @@ func MergePersonalChannelModelsIntoEntitlements(userID string, payload UserEntit
 		}
 	}
 	for _, connection := range connections {
-		if connection.Status != PersonalChannelStatusEnabled {
-			continue
-		}
 		for _, modelName := range connection.Models {
 			normalizedModel := strings.TrimSpace(modelName)
 			if normalizedModel == "" {
@@ -481,6 +485,9 @@ func ResolvePersonalRoutePolicy(userID string, token *Token, modelName string) s
 	if token != nil {
 		policy = NormalizePersonalRoutePolicy(token.RoutePolicy)
 	}
+	if policy == RoutePolicyGroupOrder {
+		return policy
+	}
 	row := PersonalChannelModelRoute{}
 	if err := DB.Select("route_policy").Where("user_id = ? AND model = ?", strings.TrimSpace(userID), strings.TrimSpace(modelName)).First(&row).Error; err == nil {
 		modelPolicy := NormalizePersonalRoutePolicy(row.RoutePolicy)
@@ -581,7 +588,7 @@ func personalProviderVerificationEndpoint(connection *PersonalChannel) (string, 
 		case "ali":
 			baseURL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
 		case "deepseek":
-			baseURL = "https://api.deepseek.com"
+			baseURL = deepseek.BaseURL
 		default:
 			return "", errors.New("个人渠道协议不受支持")
 		}
@@ -589,6 +596,9 @@ func personalProviderVerificationEndpoint(connection *PersonalChannel) (string, 
 	parsed, err := url.Parse(baseURL)
 	if err != nil {
 		return "", fmt.Errorf("个人渠道 Base URL 无效: %w", err)
+	}
+	if connection.Protocol == "anthropic" && deepseek.IsOfficialURL(parsed) {
+		return deepseek.VerificationURL(parsed, true)
 	}
 	path := strings.TrimRight(parsed.Path, "/")
 	switch connection.Protocol {
@@ -605,7 +615,7 @@ func personalProviderVerificationEndpoint(connection *PersonalChannel) (string, 
 			path += "/compatible-mode/v1"
 		}
 	case "deepseek":
-		// DeepSeek exposes its catalogue at the service root /models endpoint.
+		return deepseek.VerificationURL(parsed, false)
 	default:
 		return "", errors.New("个人渠道协议不受支持")
 	}
@@ -624,15 +634,13 @@ func truncatePersonalProviderCheckError(value string) string {
 }
 
 func ListPersonalChannelCandidatesForModel(userID string, modelName string) ([]*ChannelCandidate, error) {
-	connections, err := ListPersonalChannels(userID)
+	connections, err := ListRoutablePersonalChannels(userID)
 	if err != nil {
 		return nil, err
 	}
 	channels := make([]*ChannelCandidate, 0)
+	var credentialErr error
 	for _, connection := range connections {
-		if connection.Status != PersonalChannelStatusEnabled {
-			continue
-		}
 		matched := false
 		for _, candidate := range connection.Models {
 			if candidate == strings.TrimSpace(modelName) {
@@ -643,26 +651,15 @@ func ListPersonalChannelCandidatesForModel(userID string, modelName string) ([]*
 		if !matched {
 			continue
 		}
-		credential, decryptErr := decryptPersonalProviderCredential(connection.CredentialEncrypted)
-		if decryptErr != nil {
-			return nil, fmt.Errorf("个人渠道 %s 的凭据不可用: %w", connection.Name, decryptErr)
+		channel, err := personalChannelCandidate(&connection)
+		if err != nil {
+			credentialErr = fmt.Errorf("%w: 个人渠道 %s 的凭据不可用: %v", ErrNoChannelCandidate, connection.Name, err)
+			continue
 		}
-		baseURL := connection.BaseURL
-		channel := &ChannelCandidate{
-			PlatformChannel:     PlatformChannel{Id: PersonalChannelIDPrefix + connection.Id, Name: "personal-" + connection.Id, Protocol: connection.Protocol, Key: credential, BaseURL: &baseURL, Status: ChannelStatusEnabled, Priority: &connection.Priority},
-			PersonalChannelName: connection.Name,
-			SourceType:          PersonalChannelCandidateSourceType,
-			OwnerID:             connection.UserId,
-		}
-		rows := BuildDefaultChannelModelsWithProtocol(connection.Models, channel.GetChannelProtocol())
-		for i := range rows {
-			rows[i].ChannelId = channel.Id
-			rows[i].Type = "text"
-			rows[i].PublishEnabled = true
-			rows[i].PublishStatus = ChannelModelPublishStatusPublished
-		}
-		channel.ChannelModels = rows
 		channels = append(channels, channel)
+	}
+	if len(channels) == 0 && credentialErr != nil {
+		return nil, credentialErr
 	}
 	return channels, nil
 }
@@ -671,13 +668,16 @@ func ResolvePersonalChannelCandidate(userID string, channelID string) (*ChannelC
 	if !IsPersonalChannelCandidateID(channelID) {
 		return nil, gorm.ErrRecordNotFound
 	}
-	connection, err := GetPersonalChannel(userID, PersonalChannelIDFromCandidateID(channelID))
+	connection := &PersonalChannel{}
+	err := routablePersonalChannels(DB).Where("user_id = ? AND id = ?", userID, PersonalChannelIDFromCandidateID(channelID)).Take(connection).Error
 	if err != nil {
 		return nil, err
 	}
-	if connection.Status != PersonalChannelStatusEnabled {
-		return nil, errors.New("个人渠道已禁用")
-	}
+	connection.hydrate()
+	return personalChannelCandidate(connection)
+}
+
+func personalChannelCandidate(connection *PersonalChannel) (*ChannelCandidate, error) {
 	credential, err := decryptPersonalProviderCredential(connection.CredentialEncrypted)
 	if err != nil {
 		return nil, err
@@ -692,7 +692,6 @@ func ResolvePersonalChannelCandidate(userID string, channelID string) (*ChannelC
 	rows := BuildDefaultChannelModelsWithProtocol(connection.Models, channel.GetChannelProtocol())
 	for i := range rows {
 		rows[i].ChannelId = channel.Id
-		rows[i].Type = "text"
 		rows[i].PublishEnabled = true
 		rows[i].PublishStatus = ChannelModelPublishStatusPublished
 	}

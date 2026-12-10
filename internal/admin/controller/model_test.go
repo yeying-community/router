@@ -535,7 +535,7 @@ func TestListModelsScopesPersonalConnectionsToTheTokenOwner(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { sqlDB.Close() })
-	if err := db.AutoMigrate(&model.PersonalChannel{}, &model.PersonalChannelModelRoute{}); err != nil {
+	if err := db.AutoMigrate(&model.PersonalChannel{}, &model.PersonalDefaultGroup{}, &model.PersonalChannelModelRoute{}); err != nil {
 		t.Fatal(err)
 	}
 	connections := []model.PersonalChannel{
@@ -552,6 +552,12 @@ func TestListModelsScopesPersonalConnectionsToTheTokenOwner(t *testing.T) {
 	previousDB := model.DB
 	model.DB = db
 	t.Cleanup(func() { model.DB = previousDB })
+
+	for _, owner := range []string{"owner", "other-owner"} {
+		if err := model.SetPersonalDefaultGroupEnabled(owner, true); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	recorder := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(recorder)
@@ -850,7 +856,7 @@ func TestBuildUserModelStatusPayloadAggregatesGroupModels(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
-	if err := db.AutoMigrate(&model.GroupCatalog{}, &model.GroupModelChannel{}, &model.ChannelTest{}); err != nil {
+	if err := db.AutoMigrate(&model.GroupCatalog{}, &model.GroupModelChannel{}, &model.ChannelTest{}, &model.ChannelProbeObservation{}, &model.ChannelModelAvailability{}); err != nil {
 		t.Fatalf("auto migrate model status tables: %v", err)
 	}
 	if err := db.Create(&model.GroupCatalog{
@@ -867,42 +873,18 @@ func TestBuildUserModelStatusPayloadAggregatesGroupModels(t *testing.T) {
 	}).Error; err != nil {
 		t.Fatalf("create group model channels: %v", err)
 	}
-	if err := db.Create(&[]model.ChannelTest{
-		{
-			ChannelId: "channel-1",
-			Model:     "gpt-5.4",
-			Round:     1,
-			Type:      "text",
-			Endpoint:  model.ChannelModelEndpointChat,
-			Status:    model.ChannelTestStatusSupported,
-			Supported: true,
-			LatencyMs: 1200,
-			TestedAt:  now,
-		},
-		{
-			ChannelId: "channel-2",
-			Model:     "gpt-5.4",
-			Round:     1,
-			Type:      "text",
-			Endpoint:  model.ChannelModelEndpointResponses,
-			Status:    model.ChannelTestStatusUnsupported,
-			Supported: false,
-			LatencyMs: 3000,
-			TestedAt:  now,
-		},
-		{
-			ChannelId: "channel-3",
-			Model:     "claude-sonnet-4-6",
-			Round:     1,
-			Type:      "text",
-			Endpoint:  model.ChannelModelEndpointMessages,
-			Status:    model.ChannelTestStatusSkipped,
-			Supported: false,
-			LatencyMs: 0,
-			TestedAt:  now,
-		},
+	if err := db.Create(&[]model.ChannelProbeObservation{
+		{ID: "probe-1", ChannelID: "channel-1", BucketStart: now, Source: model.ChannelProbeSourceAutomatic, State: model.ChannelProbeObservationSuccess, Model: "gpt-5.4", Endpoint: model.ChannelModelEndpointChat, StartedAt: now, CompletedAt: now + 1},
+		{ID: "probe-2", ChannelID: "channel-2", BucketStart: now, Source: model.ChannelProbeSourceAutomatic, State: model.ChannelProbeObservationFailure, Model: "other-model", Endpoint: model.ChannelModelEndpointResponses, StartedAt: now, CompletedAt: now + 2},
+		{ID: "probe-3", ChannelID: "channel-3", BucketStart: now, Source: model.ChannelProbeSourceAutomatic, State: model.ChannelProbeObservationFailure, Model: "different-model", Endpoint: model.ChannelModelEndpointMessages, StartedAt: now, CompletedAt: now + 3},
 	}).Error; err != nil {
-		t.Fatalf("create channel tests: %v", err)
+		t.Fatalf("create channel probe observations: %v", err)
+	}
+	if err := db.Create(&model.ChannelModelAvailability{
+		ChannelID: "channel-3", Model: "claude-sonnet-4-6", UpstreamModel: "claude-sonnet-4-6",
+		State: model.ChannelModelAvailabilityMissing, CheckedAt: now, MissingSince: now,
+	}).Error; err != nil {
+		t.Fatalf("create missing model availability: %v", err)
 	}
 
 	originalDB := model.DB
@@ -962,8 +944,8 @@ func TestBuildUserModelStatusPayloadAggregatesGroupModels(t *testing.T) {
 	if gpt.HealthSource != "probe" {
 		t.Fatalf("gpt health source = %q, want probe", gpt.HealthSource)
 	}
-	if gpt.LastSignalAt != now {
-		t.Fatalf("gpt last signal at = %d, want %d", gpt.LastSignalAt, now)
+	if gpt.LastSignalAt != now+2 {
+		t.Fatalf("gpt last signal at = %d, want %d", gpt.LastSignalAt, now+2)
 	}
 	if gpt.Provider != "openai" {
 		t.Fatalf("gpt provider = %q, want openai", gpt.Provider)
@@ -990,14 +972,17 @@ func TestBuildUserModelStatusPayloadAggregatesGroupModels(t *testing.T) {
 		}
 	}
 	if len(gptObserved) != 1 {
-		t.Fatalf("gpt observed points = %d, want 1 from channel tests", len(gptObserved))
+		t.Fatalf("gpt observed points = %d, want 1 from channel health observations", len(gptObserved))
 	}
 	if gptObserved[0].State != healthtrend.StateWarning || gptObserved[0].SuccessCount != 1 || gptObserved[0].FailureCount != 1 {
-		t.Fatalf("gpt test point = %+v, want warning with 1 success and 1 failure", gptObserved[0])
+		t.Fatalf("gpt channel point = %+v, want warning with 1 healthy and 1 failed channel", gptObserved[0])
 	}
 	claude := byModel["claude-sonnet-4-6"]
-	if claude.HealthSource != "probe" {
-		t.Fatalf("claude health source = %q, want probe", claude.HealthSource)
+	if claude.HealthSource != "none" {
+		t.Fatalf("claude health source = %q, want none for an upstream-missing model", claude.HealthSource)
+	}
+	if claude.MissingUpstreamChannelCount != 1 {
+		t.Fatalf("claude missing upstream channel count = %d, want 1", claude.MissingUpstreamChannelCount)
 	}
 	if len(claude.HealthPoints) != healthtrend.BucketCount {
 		t.Fatalf("claude health points = %d, want %d", len(claude.HealthPoints), healthtrend.BucketCount)
@@ -1008,14 +993,56 @@ func TestBuildUserModelStatusPayloadAggregatesGroupModels(t *testing.T) {
 			claudeObserved = append(claudeObserved, point)
 		}
 	}
-	if len(claudeObserved) != 1 || claudeObserved[0].State != healthtrend.StateWarning {
-		t.Fatalf("claude observed point = %+v, want one warning point from skipped test", claudeObserved)
+	if len(claudeObserved) != 0 {
+		t.Fatalf("claude observed points = %+v, want no inherited channel probe for an upstream-missing model", claudeObserved)
 	}
 	if len(claude.SupportedEndpoints) != 1 || claude.SupportedEndpoints[0] != model.ChannelModelEndpointMessages {
 		t.Fatalf("claude endpoints = %#v, want messages", claude.SupportedEndpoints)
 	}
 	if len(claude.ChannelIDs) != 1 || claude.ChannelIDs[0] != "channel-3" {
 		t.Fatalf("claude channel ids = %#v, want [channel-3]", claude.ChannelIDs)
+	}
+	if err := db.AutoMigrate(&model.ChannelCircuitBreakerState{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Create(&model.ChannelCircuitBreakerState{
+		ChannelId: "channel-1", State: model.ChannelCircuitBreakerStateOpen, Reason: "upstream account detail",
+	}).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name           string
+		handler        gin.HandlerFunc
+		exposeChannels bool
+	}{
+		{"personal", GetUserModelStatus, false},
+		{"admin", GetAdminModelStatus, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			response := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(response)
+			ctx.Set("role", 10)
+			ctx.Set(ctxkey.AvailableModels, "gpt-5.4,claude-sonnet-4-6")
+			tc.handler(ctx)
+			var body struct {
+				Success bool
+				Data    struct{ Models []map[string]json.RawMessage }
+			}
+			if err := json.Unmarshal(response.Body.Bytes(), &body); err != nil || !body.Success || len(body.Data.Models) != 2 {
+				t.Fatalf("unexpected status payload: %s", response.Body)
+			}
+			for _, row := range body.Data.Models {
+				if _, ok := row["channel_ids"]; ok != tc.exposeChannels {
+					t.Fatalf("unexpected channel IDs in %s view: %s", tc.name, row["channel_ids"])
+				}
+				if string(row["model"]) == `"gpt-5.4"` {
+					_, details := row["runtime_faults"]
+					if string(row["runtime_fault_count"]) != "1" || details != tc.exposeChannels {
+						t.Fatalf("unexpected fault summary/details in %s view: %s", tc.name, row)
+					}
+				}
+			}
+		})
 	}
 }
 

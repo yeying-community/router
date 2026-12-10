@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 
 	"github.com/yeying-community/router/common/helper"
@@ -65,13 +66,12 @@ var providerTextCachePricingRules = []providerTextCachePricingRule{
 	{Provider: "anthropic", Model: "claude-sonnet-4-5-20250929", CacheReadRate: 0.1, CacheWriteRate: 1.25, SourceURL: providerTextCachePricingAnthropicURL},
 	{Provider: "anthropic", Model: "claude-sonnet-4-6", CacheReadRate: 0.1, CacheWriteRate: 1.25, SourceURL: providerTextCachePricingAnthropicURL},
 
-	// Gemini context cache read prices are already expressed in the provider
-	// catalog as context_cache. Mirror text/image/video cache reads into the
-	// text cache component so runtime token billing can consume them directly.
-	{Provider: "google", Model: "gemini-2.5-flash", Condition: "mode=standard;input_type=text_image_video", CacheReadPrice: 0.00003, SourceURL: providerTextCachePricingGoogleURL},
+	// Mirror Gemini 2.5 Flash-Lite's legacy context_cache rate into the runtime
+	// text cache component. The deprecated Pro and Flash aliases use their
+	// replacement models' official rates from December 1, 2026.
+	{Provider: "google", Model: "gemini-2.5-flash", Condition: "mode=standard", CacheReadPrice: 0.00003, SourceURL: providerTextCachePricingGoogleURL},
 	{Provider: "google", Model: "gemini-2.5-flash-lite", Condition: "mode=standard;input_type=text_image_video", CacheReadPrice: 0.00001, SourceURL: providerTextCachePricingGoogleURL},
-	{Provider: "google", Model: "gemini-2.5-pro", Condition: "mode=standard;prompt_tokens_lte=200000", CacheReadPrice: 0.000125, SourceURL: providerTextCachePricingGoogleURL},
-	{Provider: "google", Model: "gemini-2.5-pro", Condition: "mode=standard;prompt_tokens_gt=200000", CacheReadPrice: 0.00025, SourceURL: providerTextCachePricingGoogleURL},
+	{Provider: "google", Model: "gemini-2.5-pro", Condition: "mode=standard", CacheReadPrice: 0.000075, SourceURL: providerTextCachePricingGoogleURL},
 
 	// DashScope implicit cache hit prices are 20% of regular input for the
 	// non-tiered Qwen text models currently present in the catalog. Tiered Qwen
@@ -89,12 +89,10 @@ var providerTextCachePricingRules = []providerTextCachePricingRule{
 	{Provider: "qwen", Model: "qwen3-coder-next", CacheReadRate: 0.2, CacheWriteRate: 1.25, SourceURL: providerTextCachePricingQwenURL},
 	{Provider: "qwen", Model: "qwen3-coder-plus", CacheReadRate: 0.2, CacheWriteRate: 1.25, SourceURL: providerTextCachePricingQwenURL},
 
-	// DeepSeek publishes explicit cache-hit input prices. Cache misses are the
-	// regular input price already stored on the provider model rows.
-	{Provider: "deepseek", Model: "deepseek-v4-flash", CacheReadRate: 0.02, SourceURL: providerTextCachePricingDeepSeekURL},
+	// Keep history for retired DeepSeek IDs. Supported IDs have explicit
+	// cache-hit prices in the catalog refresh.
 	{Provider: "deepseek", Model: "deepseek-chat", CacheReadRate: 0.02, SourceURL: providerTextCachePricingDeepSeekURL},
 	{Provider: "deepseek", Model: "deepseek-reasoner", CacheReadRate: 0.02, SourceURL: providerTextCachePricingDeepSeekURL},
-	{Provider: "deepseek", Model: "deepseek-v4-pro", CacheReadRate: 0.008333333333333333, SourceURL: providerTextCachePricingDeepSeekURL},
 
 	// Zhipu publishes context cache read pricing for the GLM text models below.
 	{Provider: "zhipu", Model: "glm-5.2", Condition: "mode=standard", CacheReadPrice: 0.002, SourceURL: providerTextCachePricingZhipuURL},
@@ -112,8 +110,13 @@ func upsertProviderTextCachePricingComponentsWithDB(db *gorm.DB) error {
 	})
 }
 
-func upsertProviderTextCachePricingComponentsInTransaction(db *gorm.DB) error {
+func upsertProviderTextCachePricingComponentsInTransaction(db *gorm.DB, providers ...string) error {
 	for _, rule := range providerTextCachePricingRules {
+		if len(providers) > 0 && !slices.ContainsFunc(providers, func(provider string) bool {
+			return strings.EqualFold(strings.TrimSpace(provider), rule.Provider)
+		}) {
+			continue
+		}
 		if err := upsertProviderTextCachePricingRuleWithDB(db, rule); err != nil {
 			return err
 		}

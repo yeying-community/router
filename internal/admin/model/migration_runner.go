@@ -139,6 +139,13 @@ func renameChannelPersistenceTables(tx *gorm.DB) error {
 func runMainVersionedMigrations(db *gorm.DB) error {
 	migrations := []versionedMigration{
 		{
+			Version:     "202612071200_channel_probe_observations",
+			Description: "persist idempotent five-minute channel health probe observations",
+			Up: func(tx *gorm.DB) error {
+				return tx.AutoMigrate(&ChannelProbeObservation{}, &ChannelModelAvailability{})
+			},
+		},
+		{
 			Version:     "202612011000_channel_circuit_breaker_recovery_target",
 			Description: "persist normalized insufficient-balance recovery target and probe state",
 			Up: func(tx *gorm.DB) error {
@@ -2421,8 +2428,44 @@ func runMainVersionedMigrations(db *gorm.DB) error {
 				return tx.Migrator().AddColumn(&Token{}, "AutoFailover")
 			},
 		},
+		{
+			Version:     "202612031200_refresh_google_gemini_catalog",
+			Description: "refresh official Gemini models, lifecycle states, and standard pricing",
+			Up:          refreshGoogleGeminiCatalogWithDB,
+		},
+		{
+			Version:     "202612081200_refresh_deepseek_catalog",
+			Description: "refresh official DeepSeek models, lifecycle states, and peak pricing",
+			Up: func(tx *gorm.DB) error {
+				return upsertProviderMigrationProvidersWithDB(tx, "deepseek")
+			},
+		},
+		{
+			Version:     "202612081230_correct_deepseek_flash_channel_type",
+			Description: "correct DeepSeek Flash channel model type and default endpoint",
+			Up:          correctDeepSeekFlashChannelTypeWithDB,
+		},
+		{
+			Version:     "202612091200_personal_default_groups",
+			Description: "enable private default groups for existing active personal channel owners",
+			Up:          migratePersonalDefaultGroups,
+		},
 	}
 	return runVersionedMigrations(db, migrationScopeMain, migrations)
+}
+
+func correctDeepSeekFlashChannelTypeWithDB(tx *gorm.DB) error {
+	deepSeekChannels := tx.Session(&gorm.Session{NewDB: true}).
+		Model(&PlatformChannel{}).Select("id").Where("protocol = ?", "deepseek")
+	return tx.Model(&ChannelModel{}).
+		Where("channel_id IN (?) AND type = ?", deepSeekChannels, ProviderModelTypeImage).
+		Where("(upstream_model = ? OR (upstream_model = '' AND model = ?))", "deepseek-flash", "deepseek-flash").
+		Updates(map[string]any{
+			"type": ProviderModelTypeText,
+			"endpoint": gorm.Expr("CASE WHEN endpoint IN ? THEN endpoint ELSE ? END",
+				[]string{ChannelModelEndpointChat, ChannelModelEndpointMessages, ChannelModelEndpointResponses},
+				ChannelModelEndpointResponses),
+		}).Error
 }
 
 // migrateRedemptionGroupFaceValueWithDB upgrades the legacy redemption columns

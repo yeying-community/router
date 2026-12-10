@@ -21,10 +21,12 @@ import NotFound from './pages/NotFound';
 import {
   API,
   getLogo,
+  readUserFromStorage,
   getSystemName,
   isAdmin,
   showError,
   showNotice,
+  showInfo,
 } from './helpers';
 import { applyChartThemeToDocument } from './router-ui';
 import {
@@ -35,9 +37,13 @@ import { UserContext } from './context/User';
 import { StatusContext } from './context/Status';
 import { WEB3_TOKEN_STORAGE_KEY } from './helpers/web3';
 import { buildLoginPath } from './helpers/authRedirect';
-import { logoutWallet, restoreWalletSession } from './services/web3Auth';
+import {
+  getStoredAccessToken,
+  logoutWallet,
+  restoreWalletSession,
+} from './services/web3Auth';
 import { useWalletProviderStatus } from './hooks/useWalletProviderStatus';
-import { useCanManageUsers, useIsAdmin } from './hooks/useAuth';
+import { useIsAdmin } from './hooks/useAuth';
 import AdminLayout from './layouts/AdminLayout';
 import UserLayout from './layouts/UserLayout';
 import UserWorkspaceLayout from './layouts/UserWorkspaceLayout';
@@ -92,7 +98,23 @@ const WorkspaceStart = lazy(() => import('./pages/WorkspaceStart'));
 const PersonalRouting = lazy(() => import('./pages/PersonalRouting'));
 const CommunityServices = lazy(() => import('./pages/CommunityServices'));
 
+import { preferredWorkspaceHome, rememberWorkspace } from './helpers/workspace';
+
 const APP_VERSION = import.meta.env.VITE_APP_VERSION || '';
+
+function WorkspaceAccessPending() {
+  const [state] = useContext(UserContext);
+  if (!state.verificationFailed) return <Loading />;
+  return (
+    <main className='router-admin-main' role='alert'>
+      <p>{i18n.t('header.workspace_check_failed')}</p>
+      <button type='button' className='router-page-button'
+        onClick={() => window.dispatchEvent(new Event('router:retry-profile'))}>
+        {i18n.t('common.retry')}
+      </button>
+    </main>
+  );
+}
 
 function AdminOnlyRoute({ children }) {
   // Trust the in-memory UserContext (populated by /api/v1/user/self), not
@@ -102,27 +124,22 @@ function AdminOnlyRoute({ children }) {
   const [userState] = useContext(UserContext);
   const hasUser = Boolean(userState?.user);
   const isAdminUser = useIsAdmin();
-  if (!hasUser) return <Loading />;
+  useEffect(() => {
+    if (userState.verified && !isAdminUser) {
+      rememberWorkspace(userState.user?.id, 'user');
+      showInfo(i18n.t('header.workspace_access_denied'));
+    }
+  }, [userState.verified, userState.user?.id, isAdminUser]);
+  if (!hasUser || !userState.verified) return <WorkspaceAccessPending />;
   if (!isAdminUser) return <Navigate to='/workspace/entry' replace />;
   return children;
 }
 
 function RootRedirect() {
-  return (
-    <Navigate
-      to={isAdmin() ? '/admin/dashboard' : '/workspace/entry'}
-      replace
-    />
-  );
-}
-
-function DashboardRedirect() {
-  return (
-    <Navigate
-      to={isAdmin() ? '/admin/dashboard' : '/workspace/entry'}
-      replace
-    />
-  );
+  const [userState] = useContext(UserContext);
+  if (!readUserFromStorage()?.id) return <Navigate to='/login' replace />;
+  if (!userState.verified) return <WorkspaceAccessPending />;
+  return <Navigate to={preferredWorkspaceHome(userState.user)} replace />;
 }
 
 function UserWorkspaceEntryRedirect() {
@@ -355,7 +372,7 @@ function FinanceTabRedirect() {
 const DASHBOARD_SECTION_TARGETS = {
   channels: { to: '/admin/channel', tab: 'health' },
   users: { to: '/admin/user', tab: 'analytics' },
-  models: { to: '/workspace/service/models', tab: 'operations' },
+  models: { to: '/admin/model', tab: 'operations' },
 };
 
 function DashboardSectionRedirect() {
@@ -385,6 +402,7 @@ function App() {
   const location = useLocation();
   const walletDisconnectTimerRef = useRef(null);
   const walletSessionRecoveryRef = useRef(null);
+  const resumeRecoveryAtRef = useRef(0);
 
   const clearWalletSession = useCallback(async () => {
     window.clearTimeout(walletDisconnectTimerRef.current);
@@ -449,7 +467,7 @@ function App() {
           const user = JSON.parse(localStorage.getItem('user') || '{}');
           if (user?.id) {
             userDispatch({
-              type: 'login',
+              type: 'cachedLogin',
               payload: {
                 ...user,
                 token: restored.token,
@@ -522,11 +540,8 @@ function App() {
   });
 
   const loadUser = useCallback(() => {
-    let user = localStorage.getItem('user');
-    if (user) {
-      let data = JSON.parse(user);
-      userDispatch({ type: 'login', payload: data });
-    }
+    const user = readUserFromStorage();
+    if (user?.id) userDispatch({ type: 'cachedLogin', payload: user });
   }, [userDispatch]);
 
   const loadStatus = useCallback(async () => {
@@ -598,25 +613,112 @@ function App() {
   }, [loadUser, loadStatus]);
 
   useEffect(() => {
-    if (!isWalletSessionActive()) {
-      return undefined;
-    }
-    const recover = () => {
+    let pendingUser;
+    let disposed = false;
+    let retryTimer;
+    let retryDelayIndex = 0;
+    const retryDelays = [1000, 2500, 5000, 10000, 30000];
+    const clearRecoveryRetry = () => {
+      if (retryTimer) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+    };
+    const scheduleRecoveryRetry = () => {
+      if (disposed || retryTimer) return;
+      const delay = retryDelays[Math.min(retryDelayIndex, retryDelays.length - 1)];
+      retryDelayIndex = Math.min(retryDelayIndex + 1, retryDelays.length - 1);
+      retryTimer = window.setTimeout(() => {
+        retryTimer = null;
+        recover({ type: 'session-retry' });
+      }, delay);
+    };
+    const recover = async (event) => {
       if (document.visibilityState && document.visibilityState !== 'visible') {
         return;
       }
-      recoverWalletSession().then();
+      const now = Date.now();
+      if (['focus', 'visibilitychange'].includes(event?.type) && now - resumeRecoveryAtRef.current < 5000) {
+        return;
+      }
+      resumeRecoveryAtRef.current = now;
+
+      const requestedUser = readUserFromStorage()?.id;
+      if (!requestedUser) {
+        clearRecoveryRetry();
+        retryDelayIndex = 0;
+        return;
+      }
+      if (pendingUser === requestedUser) return;
+      clearRecoveryRetry();
+      pendingUser = requestedUser;
+      const stillCurrent = () => !disposed && requestedUser === readUserFromStorage()?.id;
+      try {
+        if (isWalletSessionActive()) await recoverWalletSession();
+        if (!stillCurrent()) return;
+        const response = await API.get('/api/v1/public/user/self');
+        const { success, data } = response?.data || {};
+        if (!stillCurrent()) return;
+        if (!success || !data) {
+          userDispatch({ type: 'verificationFailed' });
+          return;
+        }
+        clearRecoveryRetry();
+        retryDelayIndex = 0;
+        const cachedUser = readUserFromStorage();
+        const token = getStoredAccessToken() || cachedUser?.token;
+        const user = token ? { ...data, token } : data;
+        if (Number(user.role) < 10) rememberWorkspace(user.id, 'user');
+        localStorage.setItem('user', JSON.stringify(user));
+        userDispatch({ type: 'login', payload: user });
+      } catch (error) {
+        if (!stillCurrent()) return;
+        const status = Number(error?.response?.status || 0);
+        const transientFailure =
+          error?.silentNetworkFailure ||
+          ['ERR_NETWORK', 'ECONNABORTED', 'ETIMEDOUT'].includes(error?.code) ||
+          status === 408 ||
+          status === 425 ||
+          status === 429 ||
+          status >= 500 ||
+          !error?.response;
+        if (transientFailure) {
+          userDispatch({ type: 'verificationPending' });
+          scheduleRecoveryRetry();
+        } else {
+          userDispatch({ type: 'verificationFailed' });
+        }
+      } finally {
+        if (pendingUser === requestedUser) pendingUser = undefined;
+      }
     };
+    const expireSession = () => {
+      clearRecoveryRetry();
+      retryDelayIndex = 0;
+      userDispatch({ type: 'logout' });
+    };
+    window.addEventListener('router:session-expired', expireSession);
     recover();
+    window.addEventListener('router:retry-profile', recover);
+    window.addEventListener('router:session-recovery-needed', recover);
     window.addEventListener('focus', recover);
+    window.addEventListener('online', recover);
+    window.addEventListener('router:permissions-changed', recover);
     document.addEventListener('visibilitychange', recover);
     const timer = window.setInterval(recover, 10 * 60 * 1000);
     return () => {
+      disposed = true;
+      clearRecoveryRetry();
+      window.removeEventListener('router:session-expired', expireSession);
+      window.removeEventListener('router:retry-profile', recover);
+      window.removeEventListener('router:session-recovery-needed', recover);
       window.removeEventListener('focus', recover);
+      window.removeEventListener('online', recover);
+      window.removeEventListener('router:permissions-changed', recover);
       document.removeEventListener('visibilitychange', recover);
       window.clearInterval(timer);
     };
-  }, [isWalletSessionActive, location.pathname, recoverWalletSession]);
+  }, [isWalletSessionActive, recoverWalletSession, userDispatch]);
 
   useEffect(() => {
     return () => {
@@ -889,6 +991,14 @@ function App() {
           </PrivateRoute>
         }
       >
+        <Route
+          path='/admin/model'
+          element={
+            <Suspense fallback={<Loading />}>
+              <WorkspaceModels admin />
+            </Suspense>
+          }
+        />
         <Route path='/admin/channel' element={<ChannelLayout />} />
         <Route
           path='/admin/channel/tasks'
@@ -977,7 +1087,7 @@ function App() {
         element={<Navigate to='/workspace/entry' replace />}
       />
       <Route path='/chat' element={<Navigate to='/workspace/chat' replace />} />
-      <Route path='/dashboard' element={<DashboardRedirect />} />
+      <Route path='/dashboard' element={<RootRedirect />} />
       <Route path='/setting' element={<SettingRedirect />} />
 
       <Route

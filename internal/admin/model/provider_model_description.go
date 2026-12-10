@@ -68,8 +68,17 @@ func defaultProviderModelDeleted(provider string, modelName string) bool {
 		return modelName == "claude-3-5-haiku-20241022" || modelName == "claude-opus-4-1-20250805"
 	case "moonshot":
 		return modelName == "kimi-k2.5"
+	case "deepseek":
+		// https://api-docs.deepseek.com/zh-cn/updates
+		return modelName == "deepseek-chat" || modelName == "deepseek-reasoner"
 	case "google":
-		return modelName == "gemini-live-2.5-flash-preview"
+		switch modelName {
+		case "gemini-live-2.5-flash-preview", "gemini-2.5-flash-image-preview",
+			"imagen-4.0-generate-preview-06-06", "veo-3.0-generate-preview":
+			return true
+		default:
+			return false
+		}
 	case "minimax":
 		switch modelName {
 		case "minimax-m2", "minimax-m2.1", "minimax-m2.1-highspeed",
@@ -153,12 +162,18 @@ func defaultProviderModelStatus(provider string, modelName string) string {
 		// https://api-docs.deepseek.com/quick_start/pricing
 		switch modelName {
 		case "deepseek-v4-flash",
+			"deepseek-v4-flash-vision-exp",
 			"deepseek-chat",
 			"deepseek-reasoner":
 			return ProviderModelStatusDeprecated
 		}
 	case "google":
-		if modelName == "gemini-live-2.5-flash-preview" {
+		// https://aistudio.google.com/docs/deprecations
+		switch modelName {
+		case "gemini-live-2.5-flash-preview", "gemini-2.5-flash-image-preview",
+			"imagen-4.0-generate-preview-06-06", "veo-3.0-generate-preview",
+			"gemini-2.5-pro", "gemini-2.5-flash", "gemini-4-argon",
+			"gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts", "gemini-2.5-pro-preview-tts":
 			return ProviderModelStatusDeprecated
 		}
 	case "minimax":
