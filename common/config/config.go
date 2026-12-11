@@ -94,13 +94,6 @@ var DebugEnabled = false
 var DebugSQLEnabled = false
 var MemoryCacheEnabled = false
 
-const (
-	CacheTypeLocal = "local"
-	CacheTypeRedis = "redis"
-)
-
-var CacheType = CacheTypeLocal
-
 var LogConsumeEnabled = true
 
 var SMTPServer = ""
@@ -187,15 +180,11 @@ var RequestInterval = time.Duration(0)
 
 var SyncFrequency = 10 * 60 // unit is second
 
-var BatchUpdateEnabled = false
-var BatchUpdateInterval = 5
-
 var RelayTimeout = 0 // unit is second
 
 var GeminiSafetySetting = "BLOCK_NONE"
 
 // All duration's unit is seconds
-// Shouldn't larger then RateLimitKeyExpirationDuration
 var (
 	GlobalApiRateLimitNum            = 480
 	GlobalApiRateLimitDuration int64 = 3 * 60
@@ -213,13 +202,9 @@ var (
 	CriticalRateLimitDuration int64 = 20 * 60
 )
 
-var RateLimitKeyExpirationDuration = 20 * time.Minute
-
 var EnableMetric = false
 var MetricQueueSize = 10
 var MetricSuccessRateThreshold = 0.8
-var MetricSuccessChanSize = 1024
-var MetricFailChanSize = 128
 var MetricAutoRecoverAfterSeconds = 300
 
 var RootWalletAddress = ""

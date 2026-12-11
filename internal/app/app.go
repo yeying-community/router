@@ -48,27 +48,23 @@ func Run() {
 		logger.SysLog("running in debug mode")
 	}
 
+	// Check required Redis connectivity before applying database migrations.
+	if err := common.InitRedisClient(); err != nil {
+		logger.FatalLog("failed to initialize Redis: " + err.Error())
+	}
+
 	// Initialize SQL Database
 	model.InitDB()
 	model.InitLogDB()
 
-	var err error
-	err = model.CreateRootAccountIfNeed()
-	if err != nil {
+	if err := model.CreateRootAccountIfNeed(); err != nil {
 		logger.FatalLog("database init error: " + err.Error())
 	}
 	defer func() {
-		err := model.CloseDB()
-		if err != nil {
+		if err := model.CloseDB(); err != nil {
 			logger.FatalLog("failed to close database: " + err.Error())
 		}
 	}()
-
-	// Initialize Redis
-	err = common.InitRedisClient()
-	if err != nil {
-		logger.FatalLog("failed to initialize Redis: " + err.Error())
-	}
 
 	// Initialize options
 	model.InitOptionMap()
@@ -81,18 +77,19 @@ func Run() {
 		go model.SyncOptions(config.SyncFrequency)
 		go model.SyncChannelCache(config.SyncFrequency)
 	}
-	if config.BatchUpdateEnabled {
-		logger.SysLog("batch update enabled with interval " + strconv.Itoa(config.BatchUpdateInterval) + "s")
-		model.InitBatchUpdater()
-	}
 	if config.EnableMetric {
 		logger.SysLog("metric enabled, will disable channel if too much request failed")
 		monitor.StartMetricMonitor()
 	}
 	openai.InitTokenEncoders()
 	client.Init()
+	pollCtx, stopPolling := context.WithCancel(context.Background())
+	defer stopPolling()
+	executionCtx, stopExecuting := context.WithCancel(context.Background())
+	defer stopExecuting()
+	var workersDone <-chan struct{}
 	if config.IsMasterNode {
-		task.StartAsyncTaskWorkers()
+		workersDone = task.StartAsyncTaskWorkers(pollCtx, executionCtx)
 		channelcontroller.StartChannelHealthProbeWorker()
 		billingsvc.StartFXAutoSyncWorker()
 		billingsvc.StartChannelBillingAutoRefreshWorker()
@@ -138,17 +135,26 @@ func Run() {
 	defer signal.Stop(stopSignals)
 
 	select {
-	case err = <-serverErr:
+	case err := <-serverErr:
 		if !errors.Is(err, http.ErrServerClosed) {
 			logger.FatalLog("failed to start HTTP server: " + err.Error())
 		}
 	case sig := <-stopSignals:
+		stopPolling()
 		logger.SysLogf("received %s, shutting down HTTP server", sig)
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if err := httpServer.Shutdown(shutdownCtx); err != nil {
 			logger.SysError("HTTP server graceful shutdown failed: " + err.Error())
 			_ = httpServer.Close()
+		}
+		if workersDone != nil {
+			select {
+			case <-workersDone:
+			case <-shutdownCtx.Done():
+				stopExecuting()
+				logger.SysLog("shutdown deadline reached, unfinished tasks will expire")
+			}
 		}
 	}
 }

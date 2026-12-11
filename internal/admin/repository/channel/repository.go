@@ -14,18 +14,18 @@ import (
 
 func init() {
 	model.BindChannelRepository(model.ChannelRepository{
-		GetChannelById:               GetByID,
-		Insert:                       Insert,
-		Update:                       Update,
-		UpdateModels:                 UpdateModels,
-		UpdateResponseTime:           UpdateResponseTime,
-		Delete:                       Delete,
-		UpdateChannelStatusById:      UpdateStatusByID,
-		UpdateChannelUsedQuota:       UpdateUsedQuota,
-		UpdateChannelUsedQuotaDirect: UpdateUsedQuotaDirect,
-		UpdateChannelTestModelByID:   UpdateTestModelByID,
-		DeleteChannelByStatus:        DeleteByStatus,
-		DeleteDisabledChannel:        DeleteDisabled,
+		GetChannelById:          GetByID,
+		Insert:                  Insert,
+		Update:                  Update,
+		UpdateModels:            UpdateModels,
+		UpdateResponseTime:      UpdateResponseTime,
+		Delete:                  Delete,
+		UpdateChannelStatusById: UpdateStatusByID,
+		UpdateChannelUsedQuota:  UpdateUsedQuota,
+
+		UpdateChannelTestModelByID: UpdateTestModelByID,
+		DeleteChannelByStatus:      DeleteByStatus,
+		DeleteDisabledChannel:      DeleteDisabled,
 	})
 }
 
@@ -448,7 +448,7 @@ func UpdateResponseTime(channel *model.PlatformChannel, responseTime int64) {
 }
 
 func Delete(channel *model.PlatformChannel) error {
-	return model.DB.Transaction(func(tx *gorm.DB) error {
+	err := model.DB.Transaction(func(tx *gorm.DB) error {
 		if err := model.DeleteChannelModelsByChannelIDWithDB(tx, channel.Id); err != nil {
 			return err
 		}
@@ -460,6 +460,10 @@ func Delete(channel *model.PlatformChannel) error {
 		}
 		return tx.Delete(&model.PlatformChannel{}, "id = ?", strings.TrimSpace(channel.Id)).Error
 	})
+	if err == nil {
+		model.InvalidateChannelCache()
+	}
+	return err
 }
 
 func DeleteByID(id string) error {
@@ -491,14 +495,6 @@ func UpdateStatusByID(id string, status int) error {
 }
 
 func UpdateUsedQuota(id string, quota int64) {
-	if config.BatchUpdateEnabled {
-		model.AddBatchUpdateRecord(model.BatchUpdateTypeChannelUsedQuota, id, quota)
-		return
-	}
-	UpdateUsedQuotaDirect(id, quota)
-}
-
-func UpdateUsedQuotaDirect(id string, quota int64) {
 	err := model.DB.Model(&model.PlatformChannel{}).Where("id = ?", id).Update("used_quota", gorm.Expr("used_quota + ?", quota)).Error
 	if err != nil {
 		logger.SysError("failed to update channel used quota: " + err.Error())
@@ -541,5 +537,8 @@ func deleteChannelsByQuery(query *gorm.DB) (int64, error) {
 		rowsAffected = result.RowsAffected
 		return result.Error
 	})
+	if err == nil && rowsAffected > 0 {
+		model.InvalidateChannelCache()
+	}
 	return rowsAffected, err
 }
