@@ -16,6 +16,7 @@
 - HTTP API 契约以 [router.openapi.yaml](openapi/router.openapi.yaml) 为准，接口分层及变更规则见 [API 开发规范](openapi/API开发规范.md) 和 [接口契约说明](openapi/接口契约说明.md)。
 - 身份接入见 [钱包身份登录方案](identity/钱包身份登录方案.md)、[通行证登录方案](identity/通行证登录方案.md)和[用户账户自动注册](identity/用户账户自动注册.md)。
 - 模型路由、端点、上游错误和候选切换见 [模型路由](business/模型路由/模型路由方案.md)及该目录下专题文档。
+- Codex 的远端会话续接见 [Codex 跨设备会话续接技术方案](business/模型路由/Codex会话归档与跨设备恢复方案.md)（待评审）。
 - 供应商、渠道和模型目录见 [模型渠道](business/模型渠道/供应商规范.md)及该目录下专题文档。
 - 供应商目录更新见 [模型目录更新请求模板](business/模型渠道/模型目录更新请求模板.md)和[模型目录核验记录](business/模型渠道/模型目录核验记录/)。
 - 分组与访问策略见 [访问控制](business/访问控制/分组规范.md)。
